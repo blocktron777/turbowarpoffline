@@ -1,17 +1,48 @@
 /* sw.js — Offline cache for the packaged TurboWarp app.
-   Place this file in the SAME folder as index.html. */
+   Place this file in the SAME folder as index.html.
+   Strategy: answer from the cache at once, then refresh from the network
+   so the NEXT launch gets any update. */
 
-const CACHE_NAME = "turbowarp-offline-v1";
-const APP_SHELL = ["./", "./index.html"];
+const CACHE_PREFIX = "turbowarp-offline-";
+const CACHE_NAME = CACHE_PREFIX + "v2";
+const SHELL_URL = new URL("./index.html", self.location).href;
+const SHELL_PATHS = [
+  new URL("./", self.location).pathname,
+  new URL(SHELL_URL).pathname,
+];
+
+// Fetch from the network and store a good response under `key`.
+async function fetchAndCache(url, key, cacheMode) {
+  let response = await fetch(url, { cache: cacheMode });
+  // A redirected response can't be used to answer a navigation, so rewrap it
+  if (response.redirected) {
+    response = new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  // Never replace a good copy with an error page or a partial (206) response
+  if (response.status === 200) {
+    const copy = response.clone();
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(key, copy);
+    } catch (err) {
+      console.warn("Could not cache", url, err); // e.g. storage is full
+    }
+  }
+  return response;
+}
 
 self.addEventListener("install", (event) => {
+  // If this fails, the install fails and the browser retries on a later visit
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL))
-      .catch(() => {}) // don't fail install if one entry is missing
+    fetchAndCache(SHELL_URL, SHELL_URL, "reload").then((response) => {
+      if (!response.ok) throw new Error("App shell unavailable");
+      return self.skipWaiting();
+    })
   );
-  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
@@ -21,7 +52,8 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_NAME)
+            // Only delete this app's old caches, not others on the same origin
+            .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
             .map((key) => caches.delete(key))
         )
       )
@@ -31,46 +63,29 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
+  const url = new URL(request.url);
 
-  // Only handle GET requests
   if (request.method !== "GET") return;
+  if (url.origin !== self.location.origin) return;
+  if (request.headers.has("range")) return; // let media seeking use the network
 
-  // Navigations (page loads): try network first, fall back to the cached app
-  if (request.mode === "navigate") {
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          // Keep the freshest copy for next offline launch
-          const copy = response.clone();
-          caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.put("./index.html", copy));
-          return response;
-        })
-        .catch(() =>
-          caches
-            .match("./index.html")
-            .then((cached) => cached || caches.match("./"))
-        )
-    );
-    return;
-  }
+  const isShell =
+    request.mode === "navigate" && SHELL_PATHS.includes(url.pathname);
+  // Other pages in this folder are left to the browser
+  if (request.mode === "navigate" && !isShell) return;
 
-  // Same-origin assets (scripts, styles, images): cache-first
-  if (new URL(request.url).origin === self.location.origin) {
-    event.respondWith(
-      caches.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request)
-          .then((response) => {
-            if (response && response.ok) {
-              const copy = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-            }
-            return response;
-          })
-          .catch(() => cached);
-      })
-    );
-  }
+  const key = isShell ? SHELL_URL : request;
+  const cached = caches
+    .open(CACHE_NAME)
+    .then((cache) => cache.match(key));
+  // "no-cache" checks with the server instead of trusting the HTTP cache
+  const refresh = fetchAndCache(
+    isShell ? SHELL_URL : request.url,
+    key,
+    "no-cache"
+  );
+
+  // Keep the worker alive until the background update finishes
+  event.waitUntil(refresh.catch(() => {}));
+  event.respondWith(cached.then((hit) => hit || refresh));
 });
